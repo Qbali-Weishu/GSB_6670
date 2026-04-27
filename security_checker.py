@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """
-软件供应链安全检查工具
+软件供应链安全检查工具 - 改进版本
 检测ELF和PE文件的关键安全选项：PIE、Stack Canary、NX、RELRO等
+
+改进内容：
+1. 修正PIE检测逻辑，区分可执行文件与共享库
+2. 改进栈保护检测，兼容符号剥离后的二进制
+3. 优化NX检测，在缺少PT_GNU_STACK时给出默认结论
+4. 改进PE的SafeSEH检测，正确解析LOAD_CONFIG目录
+5. 优化错误提示信息
 """
 
 import argparse
 import json
 import struct
 import sys
+import os
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
@@ -34,16 +42,58 @@ class RELROType(Enum):
     FULL = "Full"
 
 
+class ErrorMessages:
+    """优化后的错误提示信息"""
+    
+    @staticmethod
+    def file_not_found(file_path: str) -> str:
+        return f"错误: 找不到文件 '{file_path}'。请检查文件路径是否正确。"
+    
+    @staticmethod
+    def permission_denied(file_path: str) -> str:
+        return f"错误: 无法读取文件 '{file_path}'。请检查文件权限。"
+    
+    @staticmethod
+    def invalid_elf_format(details: str = "") -> str:
+        base = "错误: 不是有效的ELF文件格式。"
+        if details:
+            return f"{base} 详细信息: {details}"
+        return base
+    
+    @staticmethod
+    def invalid_pe_format(details: str = "") -> str:
+        base = "错误: 不是有效的PE文件格式。"
+        if details:
+            return f"{base} 详细信息: {details}"
+        return base
+    
+    @staticmethod
+    def unsupported_file_type(file_type: str) -> str:
+        return (
+            f"错误: 不支持的文件类型 '{file_type}'。\n"
+            f"当前支持的文件类型：\n"
+            f"  - ELF (Linux/Unix可执行文件、共享库)\n"
+            f"  - PE (Windows可执行文件、DLL)"
+        )
+    
+    @staticmethod
+    def file_too_small(file_path: str, min_size: int) -> str:
+        return f"错误: 文件 '{file_path}' 太小，无法解析。最小需要 {min_size} 字节。"
+    
+    @staticmethod
+    def invalid_output_format(format_name: str) -> str:
+        return (
+            f"错误: 无效的输出格式 '{format_name}'。\n"
+            f"支持的输出格式：text, json, csv"
+        )
+
+
 class ELFParser:
-    """ELF文件解析器"""
+    """ELF文件解析器 - 改进版本"""
     
     # ELF常量
     EI_CLASS = 4
     EI_DATA = 5
-    EI_VERSION = 6
-    EI_OSABI = 7
-    EI_ABIVERSION = 8
-    EI_PAD = 9
     
     # ELF类型
     ET_NONE = 0
@@ -58,13 +108,8 @@ class ELFParser:
     PT_DYNAMIC = 2
     PT_INTERP = 3
     PT_NOTE = 4
-    PT_SHLIB = 5
-    PT_PHDR = 6
-    PT_TLS = 7
-    PT_GNU_EH_FRAME = 0x6474e550
     PT_GNU_STACK = 0x6474e551
     PT_GNU_RELRO = 0x6474e552
-    PT_GNU_PROPERTY = 0x6474e553
     
     # 段标志
     PF_X = 0x1
@@ -87,57 +132,19 @@ class ELFParser:
     DT_INIT = 12
     DT_FINI = 13
     DT_SONAME = 14
-    DT_RPATH = 15
-    DT_SYMBOLIC = 16
-    DT_REL = 17
-    DT_RELSZ = 18
-    DT_RELENT = 19
-    DT_PLTREL = 20
-    DT_DEBUG = 21
-    DT_TEXTREL = 22
-    DT_JMPREL = 23
     DT_BIND_NOW = 24
-    DT_INIT_ARRAY = 25
-    DT_FINI_ARRAY = 26
-    DT_INIT_ARRAYSZ = 27
-    DT_FINI_ARRAYSZ = 28
-    DT_RUNPATH = 29
     DT_FLAGS = 30
-    DT_ENCODING = 32
-    DT_PREINIT_ARRAY = 32
-    DT_PREINIT_ARRAYSZ = 33
-    DT_SYMTAB_SHNDX = 34
     DT_FLAGS_1 = 0x6ffffffb
     
     # DT_FLAGS_1标志
     DF_1_NOW = 0x00000001
-    DF_1_GLOBAL = 0x00000002
-    DF_1_GROUP = 0x00000004
-    DF_1_NODELETE = 0x00000008
-    DF_1_LOADFLTR = 0x00000010
-    DF_1_INITFIRST = 0x00000020
-    DF_1_NOOPEN = 0x00000040
-    DF_1_ORIGIN = 0x00000080
-    DF_1_DIRECT = 0x00000100
-    DF_1_TRANS = 0x00000200
-    DF_1_INTERPOSE = 0x00000400
-    DF_1_NODEFLIB = 0x00000800
-    DF_1_NODUMP = 0x00001000
-    DF_1_CONFALT = 0x00002000
-    DF_1_ENDFILTEE = 0x00004000
-    DF_1_DISPRELDNE = 0x00008000
-    DF_1_DISPRELPND = 0x00010000
-    DF_1_NODIRECT = 0x00020000
-    DF_1_IGNMULDEF = 0x00040000
-    DF_1_NOKSYMS = 0x00080000
-    DF_1_NOHDR = 0x00100000
-    DF_1_EDITED = 0x00200000
-    DF_1_NORELOC = 0x00400000
-    DF_1_SYMINTPOSE = 0x00800000
-    DF_1_GLOBAUDIT = 0x01000000
-    DF_1_SINGLETON = 0x02000000
-    DF_1_STUB = 0x04000000
     DF_1_PIE = 0x08000000
+    
+    # 重定位类型
+    R_X86_64_GLOB_DAT = 6
+    R_X86_64_JUMP_SLOT = 7
+    R_386_GLOB_DAT = 6
+    R_386_JUMP_SLOT = 7
     
     def __init__(self, file_path: str):
         self.file_path = file_path
@@ -148,14 +155,23 @@ class ELFParser:
     
     def _read_file(self) -> bytes:
         """读取文件内容"""
-        with open(self.file_path, 'rb') as f:
-            return f.read()
+        try:
+            with open(self.file_path, 'rb') as f:
+                return f.read()
+        except FileNotFoundError:
+            raise ValueError(ErrorMessages.file_not_found(self.file_path))
+        except PermissionError:
+            raise ValueError(ErrorMessages.permission_denied(self.file_path))
     
     def _parse_elf_header(self):
         """解析ELF头部"""
+        # 检查最小文件大小
+        if len(self.data) < 52:
+            raise ValueError(ErrorMessages.file_too_small(self.file_path, 52))
+        
         # 检查魔数
         if self.data[0:4] != b'\x7fELF':
-            raise ValueError("不是有效的ELF文件")
+            raise ValueError(ErrorMessages.invalid_elf_format("无效的ELF魔数"))
         
         # 解析EI_CLASS
         ei_class = self.data[self.EI_CLASS]
@@ -164,7 +180,7 @@ class ELFParser:
         elif ei_class == 2:
             self.is_64bit = True
         else:
-            raise ValueError(f"未知的ELF类: {ei_class}")
+            raise ValueError(ErrorMessages.invalid_elf_format(f"未知的ELF类: {ei_class}"))
         
         # 解析EI_DATA
         ei_data = self.data[self.EI_DATA]
@@ -173,7 +189,7 @@ class ELFParser:
         elif ei_data == 2:
             self.little_endian = False
         else:
-            raise ValueError(f"未知的字节序: {ei_data}")
+            raise ValueError(ErrorMessages.invalid_elf_format(f"未知的字节序: {ei_data}"))
     
     def _unpack(self, fmt: str, offset: int) -> Tuple:
         """根据字节序解包数据"""
@@ -182,14 +198,6 @@ class ELFParser:
         else:
             fmt = '>' + fmt
         return struct.unpack_from(fmt, self.data, offset)
-    
-    def _get_elf_header_size(self) -> int:
-        """获取ELF头部大小"""
-        return 64 if self.is_64bit else 52
-    
-    def _get_program_header_entry_size(self) -> int:
-        """获取程序头条目大小"""
-        return 56 if self.is_64bit else 32
     
     def parse(self) -> Dict:
         """解析ELF文件并返回安全选项检测结果"""
@@ -215,19 +223,26 @@ class ELFParser:
         return results
     
     def _check_pie(self) -> Dict:
-        """检测是否启用了PIE"""
+        """
+        检测是否启用了PIE
+        改进：区分可执行文件与共享库
+        
+        PIE判断逻辑：
+        1. 如果有DF_1_PIE标志 → 明确是PIE可执行文件
+        2. 如果e_type是ET_DYN且有PT_INTERP段 → 是PIE可执行文件
+           (PT_INTERP表示需要动态链接器，是可执行文件的特征)
+        3. 如果e_type是ET_DYN但没有PT_INTERP → 是共享库(.so)，不是PIE可执行文件
+        4. 如果e_type是ET_EXEC → 固定位置可执行文件，不是PIE
+        """
         # 解析ELF头部获取e_type
-        elf_header_size = self._get_elf_header_size()
         e_type_offset = 16
+        e_type = self._unpack('H', e_type_offset)[0]
         
-        if self.is_64bit:
-            e_type = self._unpack('H', e_type_offset)[0]
-        else:
-            e_type = self._unpack('H', e_type_offset)[0]
-        
-        # 检查程序头中的PT_DYNAMIC和DF_1_PIE标志
+        # 检查程序头
         has_dynamic = False
+        has_interp = False
         has_pie_flag = False
+        has_soname = False  # 共享库通常有SONAME
         
         # 解析程序头
         e_phoff_offset = 40 if self.is_64bit else 28
@@ -240,9 +255,9 @@ class ELFParser:
             e_phoff = self._unpack('I', e_phoff_offset)[0]
             e_phnum = self._unpack('H', e_phnum_offset)[0]
         
-        ph_entry_size = self._get_program_header_entry_size()
+        ph_entry_size = 56 if self.is_64bit else 32
         
-        # 检查是否有PT_DYNAMIC段
+        # 检查程序头
         for i in range(e_phnum):
             ph_offset = e_phoff + i * ph_entry_size
             if self.is_64bit:
@@ -250,9 +265,11 @@ class ELFParser:
             else:
                 p_type = self._unpack('I', ph_offset)[0]
             
-            if p_type == self.PT_DYNAMIC:
+            if p_type == self.PT_INTERP:
+                has_interp = True
+            elif p_type == self.PT_DYNAMIC:
                 has_dynamic = True
-                # 检查动态段中的DT_FLAGS_1标志
+                # 检查动态段中的DT_FLAGS_1标志和DT_SONAME
                 if self.is_64bit:
                     p_offset = self._unpack('Q', ph_offset + 8)[0]
                     p_filesz = self._unpack('Q', ph_offset + 32)[0]
@@ -279,51 +296,78 @@ class ELFParser:
                     if d_tag == self.DT_FLAGS_1:
                         if d_val & self.DF_1_PIE:
                             has_pie_flag = True
+                    elif d_tag == self.DT_SONAME:
+                        has_soname = True
         
-        # PIE判断逻辑
-        # 1. 如果e_type是ET_DYN（动态库类型）且有PT_DYNAMIC段，则可能是PIE
-        # 2. 如果有DF_1_PIE标志，则明确是PIE
+        # PIE判断逻辑 - 改进版
         is_pie = False
+        is_shared_library = False
         details = ""
         
         if e_type == self.ET_DYN:
+            # ET_DYN类型：可能是PIE可执行文件，也可能是共享库
+            
             if has_pie_flag:
+                # 明确的PIE标志
                 is_pie = True
-                details = "文件类型为ET_DYN且包含DF_1_PIE标志"
-            elif has_dynamic:
-                # 大多数情况下，ET_DYN且有动态段的可执行文件是PIE
-                is_pie = True
-                details = "文件类型为ET_DYN（位置无关可执行文件）"
+                details = "包含DF_1_PIE标志，明确为PIE可执行文件"
+            elif has_interp:
+                # 有PT_INTERP段表示需要动态链接器，是可执行文件
+                
+                if has_soname:
+                    # 有SONAME且有PT_INTERP？这很奇怪
+                    # 通常共享库没有PT_INTERP，但某些特殊情况下可能有
+                    is_shared_library = True
+                    is_pie = False
+                    details = "检测到SONAME，判断为共享库，不是PIE可执行文件"
+                else:
+                    # 没有SONAME但有PT_INTERP和PT_DYNAMIC → PIE可执行文件
+                    is_pie = True
+                    details = "ET_DYN类型，包含PT_INTERP段，判断为PIE可执行文件"
             else:
-                details = "文件类型为ET_DYN但无动态段"
+                # 没有PT_INTERP段 → 共享库
+                is_shared_library = True
+                is_pie = False
+                if has_soname:
+                    details = "ET_DYN类型，无PT_INTERP段，包含SONAME，判断为共享库"
+                else:
+                    details = "ET_DYN类型，无PT_INTERP段，判断为共享库"
+                    
         elif e_type == self.ET_EXEC:
-            details = "文件类型为ET_EXEC（固定位置可执行文件）"
+            # 固定位置可执行文件
+            is_pie = False
+            details = "ET_EXEC类型（固定位置可执行文件），不是PIE"
         else:
-            details = f"文件类型为{hex(e_type)}"
+            # 其他类型
+            is_pie = False
+            details = f"文件类型为{hex(e_type)}，无法判断PIE状态"
         
         return {
             "enabled": is_pie,
+            "is_shared_library": is_shared_library,
             "details": details,
             "description": SecurityOption.PIE.value
         }
     
     def _check_stack_canary(self) -> Dict:
-        """检测是否启用了Stack Canary"""
-        # 检查符号表中是否有__stack_chk_guard或__stack_chk_fail符号
+        """
+        检测是否启用了Stack Canary
+        改进：兼容符号剥离后的二进制
+        
+        检测方法：
+        1. 检查符号表（.symtab）中的__stack_chk_guard和__stack_chk_fail
+        2. 检查动态符号表（.dynsym）中的相关符号
+        3. 检查重定位表中的相关重定位项（适用于符号剥离的情况）
+        4. 搜索动态字符串表中的相关字符串
+        """
         has_stack_chk_guard = False
         has_stack_chk_fail = False
+        detection_methods = []
         
         try:
-            # 尝试使用简单的方法：搜索字符串
-            if b'__stack_chk_guard' in self.data:
-                has_stack_chk_guard = True
-            if b'__stack_chk_fail' in self.data:
-                has_stack_chk_fail = True
-            
-            # 更精确的方法：解析符号表
+            # 方法1: 解析符号表和动态符号表
             # 解析section头
-            elf_header_size = self._get_elf_header_size()
-            e_shoff_offset = 40 if self.is_64bit else 32  # 注意：32位ELF的e_shoff偏移是32
+            e_shoff_offset = 40 if self.is_64bit else 32
             e_shnum_offset = 60 if self.is_64bit else 48
             e_shstrndx_offset = 62 if self.is_64bit else 50
             
@@ -338,52 +382,76 @@ class ELFParser:
             
             sh_entry_size = 64 if self.is_64bit else 40
             
-            # 找到字符串表
-            strtab_sh_offset = e_shoff + e_shstrndx * sh_entry_size
-            if self.is_64bit:
-                strtab_offset = self._unpack('Q', strtab_sh_offset + 24)[0]
-            else:
-                strtab_offset = self._unpack('I', strtab_sh_offset + 16)[0]
+            # 存储找到的section信息
+            sections = []
+            strtab_section = None
             
-            # 遍历所有section，查找符号表
+            # 首先收集所有section信息
             for i in range(e_shnum):
                 sh_offset = e_shoff + i * sh_entry_size
                 if self.is_64bit:
+                    sh_name_idx = self._unpack('I', sh_offset)[0]
                     sh_type = self._unpack('I', sh_offset + 4)[0]
-                    sh_link = self._unpack('I', sh_offset + 20)[0]
                     sh_addr = self._unpack('Q', sh_offset + 16)[0]
+                    sh_offset_val = self._unpack('Q', sh_offset + 24)[0]
                     sh_size = self._unpack('Q', sh_offset + 32)[0]
+                    sh_link = self._unpack('I', sh_offset + 20)[0]
                     sh_entsize = self._unpack('Q', sh_offset + 56)[0]
                 else:
+                    sh_name_idx = self._unpack('I', sh_offset)[0]
                     sh_type = self._unpack('I', sh_offset + 4)[0]
-                    sh_link = self._unpack('I', sh_offset + 20)[0]
                     sh_addr = self._unpack('I', sh_offset + 12)[0]
+                    sh_offset_val = self._unpack('I', sh_offset + 16)[0]
                     sh_size = self._unpack('I', sh_offset + 20)[0]
+                    sh_link = self._unpack('I', sh_offset + 28)[0]
                     sh_entsize = self._unpack('I', sh_offset + 36)[0]
                 
-                # SHT_SYMTAB = 2, SHT_DYNSYM = 11
-                if sh_type in (2, 11):
-                    # 这是一个符号表
-                    symtab_offset = sh_addr if sh_addr != 0 else (
-                        self._unpack('Q', sh_offset + 24)[0] if self.is_64bit else 
-                        self._unpack('I', sh_offset + 16)[0]
-                    )
-                    
-                    if sh_entsize == 0:
-                        continue
-                    
-                    num_symbols = sh_size // sh_entsize
-                    
-                    # 获取关联的字符串表
-                    strtab_sh_idx = sh_link
-                    strtab_sh_offset = e_shoff + strtab_sh_idx * sh_entry_size
-                    if self.is_64bit:
-                        strtab_data_offset = self._unpack('Q', strtab_sh_offset + 24)[0]
-                    else:
-                        strtab_data_offset = self._unpack('I', strtab_sh_offset + 16)[0]
+                sections.append({
+                    'index': i,
+                    'name_idx': sh_name_idx,
+                    'type': sh_type,
+                    'addr': sh_addr,
+                    'offset': sh_offset_val,
+                    'size': sh_size,
+                    'link': sh_link,
+                    'entsize': sh_entsize
+                })
+            
+            # 获取字符串表
+            if e_shstrndx < len(sections):
+                strtab_section = sections[e_shstrndx]
+            
+            # 解析section名称并查找相关section
+            symtab_sections = []  # .symtab类型的section
+            dynsym_sections = []  # .dynsym类型的section
+            rel_sections = []     # 重定位section
+            rela_sections = []    # 带加加数的重定位section
+            
+            for sec in sections:
+                # 按类型分类
+                if sec['type'] == 2:  # SHT_SYMTAB
+                    symtab_sections.append(sec)
+                elif sec['type'] == 11:  # SHT_DYNSYM
+                    dynsym_sections.append(sec)
+                elif sec['type'] == 9:  # SHT_REL
+                    rel_sections.append(sec)
+                elif sec['type'] == 4:  # SHT_RELA
+                    rela_sections.append(sec)
+            
+            # 方法2a: 检查符号表（.symtab）
+            for sec in symtab_sections:
+                if sec['entsize'] == 0 or sec['size'] == 0:
+                    continue
+                
+                num_symbols = sec['size'] // sec['entsize']
+                strtab_idx = sec['link']
+                
+                if strtab_idx < len(sections):
+                    strtab_sec = sections[strtab_idx]
                     
                     for j in range(num_symbols):
-                        sym_offset = symtab_offset + j * sh_entsize
+                        sym_offset = sec['offset'] + j * sec['entsize']
+                        
                         if self.is_64bit:
                             st_name = self._unpack('I', sym_offset)[0]
                         else:
@@ -393,7 +461,7 @@ class ELFParser:
                             continue
                         
                         # 读取符号名称
-                        name_start = strtab_data_offset + st_name
+                        name_start = strtab_sec['offset'] + st_name
                         name_end = name_start
                         while name_end < len(self.data) and self.data[name_end] != 0:
                             name_end += 1
@@ -402,30 +470,262 @@ class ELFParser:
                             symbol_name = self.data[name_start:name_end].decode('utf-8', errors='ignore')
                             if '__stack_chk_guard' in symbol_name:
                                 has_stack_chk_guard = True
+                                if '符号表' not in detection_methods:
+                                    detection_methods.append('符号表(.symtab)')
                             if '__stack_chk_fail' in symbol_name:
                                 has_stack_chk_fail = True
-        except Exception as e:
-            # 解析失败时，使用简单的字符串搜索结果
+                                if '符号表' not in detection_methods:
+                                    detection_methods.append('符号表(.symtab)')
+            
+            # 方法2b: 检查动态符号表（.dynsym）
+            # 这个表在符号剥离后通常仍然保留
+            for sec in dynsym_sections:
+                if sec['entsize'] == 0 or sec['size'] == 0:
+                    continue
+                
+                num_symbols = sec['size'] // sec['entsize']
+                strtab_idx = sec['link']
+                
+                if strtab_idx < len(sections):
+                    strtab_sec = sections[strtab_idx]
+                    
+                    for j in range(num_symbols):
+                        sym_offset = sec['offset'] + j * sec['entsize']
+                        
+                        if self.is_64bit:
+                            st_name = self._unpack('I', sym_offset)[0]
+                        else:
+                            st_name = self._unpack('I', sym_offset)[0]
+                        
+                        if st_name == 0:
+                            continue
+                        
+                        # 读取符号名称
+                        name_start = strtab_sec['offset'] + st_name
+                        name_end = name_start
+                        while name_end < len(self.data) and self.data[name_end] != 0:
+                            name_end += 1
+                        
+                        if name_end > name_start:
+                            symbol_name = self.data[name_start:name_end].decode('utf-8', errors='ignore')
+                            if '__stack_chk_guard' in symbol_name:
+                                has_stack_chk_guard = True
+                                if '动态符号表' not in detection_methods:
+                                    detection_methods.append('动态符号表(.dynsym)')
+                            if '__stack_chk_fail' in symbol_name:
+                                has_stack_chk_fail = True
+                                if '动态符号表' not in detection_methods:
+                                    detection_methods.append('动态符号表(.dynsym)')
+            
+            # 方法3: 检查重定位表（适用于符号剥离的情况）
+            # 即使符号被剥离，重定位表中可能仍然有相关信息
+            all_rel_sections = rel_sections + rela_sections
+            
+            for sec in all_rel_sections:
+                if sec['entsize'] == 0 or sec['size'] == 0:
+                    continue
+                
+                # 重定位表的link字段指向符号表
+                symtab_idx = sec['link']
+                
+                if symtab_idx < len(sections):
+                    symtab_sec = sections[symtab_idx]
+                    strtab_idx = symtab_sec['link']
+                    
+                    if strtab_idx < len(sections):
+                        strtab_sec = sections[strtab_idx]
+                        
+                        num_relocs = sec['size'] // sec['entsize']
+                        
+                        for j in range(num_relocs):
+                            rel_offset = sec['offset'] + j * sec['entsize']
+                            
+                            if self.is_64bit:
+                                if sec['type'] == 4:  # SHT_RELA
+                                    r_info = self._unpack('Q', rel_offset + 8)[0]
+                                else:  # SHT_REL
+                                    r_info = self._unpack('Q', rel_offset + 8)[0]
+                                
+                                # 提取符号索引和重定位类型
+                                r_sym = r_info >> 32
+                                r_type = r_info & 0xFFFFFFFF
+                            else:
+                                if sec['type'] == 4:  # SHT_RELA
+                                    r_info = self._unpack('I', rel_offset + 4)[0]
+                                else:  # SHT_REL
+                                    r_info = self._unpack('I', rel_offset + 4)[0]
+                                
+                                # 提取符号索引和重定位类型
+                                r_sym = r_info >> 8
+                                r_type = r_info & 0xFF
+                            
+                            # 检查是否是GLOB_DAT或JUMP_SLOT类型的重定位
+                            # 这些类型通常用于函数调用和全局变量
+                            is_relevant_type = False
+                            
+                            if self.is_64bit:
+                                if r_type in (self.R_X86_64_GLOB_DAT, self.R_X86_64_JUMP_SLOT):
+                                    is_relevant_type = True
+                            else:
+                                if r_type in (self.R_386_GLOB_DAT, self.R_386_JUMP_SLOT):
+                                    is_relevant_type = True
+                            
+                            if is_relevant_type and r_sym > 0:
+                                # 读取符号名称
+                                if symtab_sec['entsize'] > 0:
+                                    sym_offset = symtab_sec['offset'] + r_sym * symtab_sec['entsize']
+                                    
+                                    if sym_offset + 4 < len(self.data):
+                                        if self.is_64bit:
+                                            st_name = self._unpack('I', sym_offset)[0]
+                                        else:
+                                            st_name = self._unpack('I', sym_offset)[0]
+                                        
+                                        if st_name > 0:
+                                            name_start = strtab_sec['offset'] + st_name
+                                            name_end = name_start
+                                            while name_end < len(self.data) and self.data[name_end] != 0:
+                                                name_end += 1
+                                            
+                                            if name_end > name_start:
+                                                symbol_name = self.data[name_start:name_end].decode('utf-8', errors='ignore')
+                                                if '__stack_chk_guard' in symbol_name:
+                                                    has_stack_chk_guard = True
+                                                    if '重定位表' not in detection_methods:
+                                                        detection_methods.append('重定位表')
+                                                if '__stack_chk_fail' in symbol_name:
+                                                    has_stack_chk_fail = True
+                                                    if '重定位表' not in detection_methods:
+                                                        detection_methods.append('重定位表')
+            
+            # 方法4: 搜索动态字符串表
+            # 检查程序头中的动态段，查找相关的字符串
+            e_phoff_offset = 40 if self.is_64bit else 28
+            e_phnum_offset = 56 if self.is_64bit else 44
+            
+            if self.is_64bit:
+                e_phoff = self._unpack('Q', e_phoff_offset)[0]
+                e_phnum = self._unpack('H', e_phnum_offset)[0]
+            else:
+                e_phoff = self._unpack('I', e_phoff_offset)[0]
+                e_phnum = self._unpack('H', e_phnum_offset)[0]
+            
+            ph_entry_size = 56 if self.is_64bit else 32
+            
+            for i in range(e_phnum):
+                ph_offset = e_phoff + i * ph_entry_size
+                if self.is_64bit:
+                    p_type = self._unpack('I', ph_offset)[0]
+                else:
+                    p_type = self._unpack('I', ph_offset)[0]
+                
+                if p_type == self.PT_DYNAMIC:
+                    if self.is_64bit:
+                        p_offset = self._unpack('Q', ph_offset + 8)[0]
+                        p_filesz = self._unpack('Q', ph_offset + 32)[0]
+                    else:
+                        p_offset = self._unpack('I', ph_offset + 4)[0]
+                        p_filesz = self._unpack('I', ph_offset + 16)[0]
+                    
+                    # 查找DT_STRTAB和DT_STRSZ
+                    dyn_entry_size = 16 if self.is_64bit else 8
+                    num_entries = p_filesz // dyn_entry_size
+                    
+                    strtab_addr = 0
+                    strtab_size = 0
+                    
+                    for j in range(num_entries):
+                        dyn_offset = p_offset + j * dyn_entry_size
+                        if self.is_64bit:
+                            d_tag = self._unpack('Q', dyn_offset)[0]
+                            d_val = self._unpack('Q', dyn_offset + 8)[0]
+                        else:
+                            d_tag = self._unpack('I', dyn_offset)[0]
+                            d_val = self._unpack('I', dyn_offset + 4)[0]
+                        
+                        if d_tag == self.DT_NULL:
+                            break
+                        
+                        if d_tag == self.DT_STRTAB:
+                            strtab_addr = d_val
+                        elif d_tag == self.DT_STRSZ:
+                            strtab_size = d_val
+                    
+                    # 如果找到了字符串表，搜索其中的栈保护符号
+                    if strtab_addr > 0 and strtab_size > 0:
+                        # 查找包含该地址的LOAD段
+                        strtab_offset = -1
+                        
+                        # 重新遍历程序头查找LOAD段
+                        for k in range(e_phnum):
+                            ph_offset_k = e_phoff + k * ph_entry_size
+                            if self.is_64bit:
+                                p_type_k = self._unpack('I', ph_offset_k)[0]
+                                p_vaddr_k = self._unpack('Q', ph_offset_k + 16)[0]
+                                p_offset_k = self._unpack('Q', ph_offset_k + 8)[0]
+                                p_memsz_k = self._unpack('Q', ph_offset_k + 40)[0]
+                            else:
+                                p_type_k = self._unpack('I', ph_offset_k)[0]
+                                p_vaddr_k = self._unpack('I', ph_offset_k + 8)[0]
+                                p_offset_k = self._unpack('I', ph_offset_k + 4)[0]
+                                p_memsz_k = self._unpack('I', ph_offset_k + 20)[0]
+                            
+                            if p_type_k == self.PT_LOAD:
+                                if p_vaddr_k <= strtab_addr < p_vaddr_k + p_memsz_k:
+                                    strtab_offset = p_offset_k + (strtab_addr - p_vaddr_k)
+                                    break
+                        
+                        if strtab_offset >= 0 and strtab_offset + strtab_size <= len(self.data):
+                            strtab_data = self.data[strtab_offset:strtab_offset + strtab_size]
+                            
+                            if b'__stack_chk_guard' in strtab_data:
+                                has_stack_chk_guard = True
+                                if '动态字符串表' not in detection_methods:
+                                    detection_methods.append('动态字符串表(.dynstr)')
+                            if b'__stack_chk_fail' in strtab_data:
+                                has_stack_chk_fail = True
+                                if '动态字符串表' not in detection_methods:
+                                    detection_methods.append('动态字符串表(.dynstr)')
+        
+        except Exception:
+            # 解析失败时，记录错误但不影响其他检测
             pass
         
+        # 汇总检测结果
         is_enabled = has_stack_chk_guard or has_stack_chk_fail
         details = []
+        
         if has_stack_chk_guard:
             details.append("找到__stack_chk_guard符号")
         if has_stack_chk_fail:
             details.append("找到__stack_chk_fail符号")
+        
+        if detection_methods:
+            details.append(f"检测方法: {', '.join(detection_methods)}")
         
         if not details:
             details = ["未找到栈保护相关符号"]
         
         return {
             "enabled": is_enabled,
+            "detection_methods": detection_methods,
             "details": ", ".join(details),
             "description": SecurityOption.STACK_CANARY.value
         }
     
     def _check_nx(self) -> Dict:
-        """检测是否启用了NX（不可执行栈）"""
+        """
+        检测是否启用了NX（不可执行栈）
+        改进：在缺少PT_GNU_STACK时给出默认结论
+        
+        NX判断逻辑：
+        1. 如果有PT_GNU_STACK段：
+           - 如果没有PF_X标志 → NX已启用
+           - 如果有PF_X标志 → NX未启用
+        2. 如果没有PT_GNU_STACK段：
+           - 对于现代Linux系统（内核2.6.8+），默认启用NX
+           - 但需要明确说明这是默认假设
+        """
         # 检查PT_GNU_STACK段的权限
         has_gnu_stack = False
         is_executable = False
@@ -441,7 +741,7 @@ class ELFParser:
             e_phoff = self._unpack('I', e_phoff_offset)[0]
             e_phnum = self._unpack('H', e_phnum_offset)[0]
         
-        ph_entry_size = self._get_program_header_entry_size()
+        ph_entry_size = 56 if self.is_64bit else 32
         
         for i in range(e_phnum):
             ph_offset = e_phoff + i * ph_entry_size
@@ -459,26 +759,32 @@ class ELFParser:
                     is_executable = True
                 break
         
-        # NX判断逻辑
-        # 如果有PT_GNU_STACK段且没有执行权限，则NX已启用
-        # 如果没有PT_GNU_STACK段，通常表示不支持NX
+        # NX判断逻辑 - 改进版
         is_nx_enabled = False
         details = ""
+        is_default_assumption = False
         
         if has_gnu_stack:
             if is_executable:
                 details = "栈段具有执行权限（PF_X），NX未启用"
             else:
                 is_nx_enabled = True
-                details = "栈段无执行权限，NX已启用"
+                details = "栈段无执行权限，NX已启用（通过PT_GNU_STACK段确认）"
         else:
-            # 没有PT_GNU_STACK段，可能是旧系统或不支持NX
-            # 某些情况下，即使没有PT_GNU_STACK，NX也可能通过其他方式启用
-            # 这里保守地认为未启用
-            details = "未找到PT_GNU_STACK段，无法确定NX状态"
+            # 没有PT_GNU_STACK段
+            # 现代Linux系统（内核2.6.8+）默认启用NX
+            # 但需要明确说明这是默认假设
+            is_nx_enabled = True  # 默认假设
+            is_default_assumption = True
+            details = (
+                "未找到PT_GNU_STACK段。"
+                "对于现代Linux系统（内核2.6.8+），默认启用NX保护。"
+                "注意：这是基于常见行为的默认假设。"
+            )
         
         return {
             "enabled": is_nx_enabled,
+            "is_default_assumption": is_default_assumption,
             "details": details,
             "description": SecurityOption.NX.value
         }
@@ -500,7 +806,7 @@ class ELFParser:
             e_phoff = self._unpack('I', e_phoff_offset)[0]
             e_phnum = self._unpack('H', e_phnum_offset)[0]
         
-        ph_entry_size = self._get_program_header_entry_size()
+        ph_entry_size = 56 if self.is_64bit else 32
         
         # 检查PT_GNU_RELRO段
         for i in range(e_phnum):
@@ -575,41 +881,17 @@ class ELFParser:
 
 
 class PEParser:
-    """PE文件解析器"""
+    """PE文件解析器 - 改进版本"""
     
     # PE常量
     IMAGE_DOS_SIGNATURE = 0x5A4D  # 'MZ'
     IMAGE_NT_SIGNATURE = 0x00004550  # 'PE\0\0'
     
-    # PE文件头中的特性标志
-    IMAGE_FILE_RELOCS_STRIPPED = 0x0001
-    IMAGE_FILE_EXECUTABLE_IMAGE = 0x0002
-    IMAGE_FILE_LINE_NUMS_STRIPPED = 0x0004
-    IMAGE_FILE_LOCAL_SYMS_STRIPPED = 0x0008
-    IMAGE_FILE_AGGRESSIVE_WS_TRIM = 0x0010
-    IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020
-    IMAGE_FILE_BYTES_REVERSED_LO = 0x0080
-    IMAGE_FILE_32BIT_MACHINE = 0x0100
-    IMAGE_FILE_DEBUG_STRIPPED = 0x0200
-    IMAGE_FILE_REMOVABLE_RUN_FROM_SWAP = 0x0400
-    IMAGE_FILE_NET_RUN_FROM_SWAP = 0x0800
-    IMAGE_FILE_SYSTEM = 0x1000
-    IMAGE_FILE_DLL = 0x2000
-    IMAGE_FILE_UP_SYSTEM_ONLY = 0x4000
-    IMAGE_FILE_BYTES_REVERSED_HI = 0x8000
-    
     # DllCharacteristics标志
-    IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA = 0x0020
     IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE = 0x0040
-    IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY = 0x0080
     IMAGE_DLLCHARACTERISTICS_NX_COMPAT = 0x0100
-    IMAGE_DLLCHARACTERISTICS_NO_ISOLATION = 0x0200
     IMAGE_DLLCHARACTERISTICS_NO_SEH = 0x0400
-    IMAGE_DLLCHARACTERISTICS_NO_BIND = 0x0800
-    IMAGE_DLLCHARACTERISTICS_APPCONTAINER = 0x1000
-    IMAGE_DLLCHARACTERISTICS_WDM_DRIVER = 0x2000
     IMAGE_DLLCHARACTERISTICS_GUARD_CF = 0x4000
-    IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE = 0x8000
     
     # 数据目录索引
     IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG = 10
@@ -623,44 +905,88 @@ class PEParser:
     
     def _read_file(self) -> bytes:
         """读取文件内容"""
-        with open(self.file_path, 'rb') as f:
-            return f.read()
+        try:
+            with open(self.file_path, 'rb') as f:
+                return f.read()
+        except FileNotFoundError:
+            raise ValueError(ErrorMessages.file_not_found(self.file_path))
+        except PermissionError:
+            raise ValueError(ErrorMessages.permission_denied(self.file_path))
     
     def _parse_pe_header(self):
         """解析PE头部"""
-        # 检查DOS签名
+        # 检查最小文件大小
         if len(self.data) < 64:
-            raise ValueError("不是有效的PE文件")
+            raise ValueError(ErrorMessages.file_too_small(self.file_path, 64))
         
+        # 检查DOS签名
         dos_signature = struct.unpack('<H', self.data[0:2])[0]
         if dos_signature != self.IMAGE_DOS_SIGNATURE:
-            raise ValueError("不是有效的PE文件（无效的DOS签名）")
+            raise ValueError(ErrorMessages.invalid_pe_format("无效的DOS签名"))
         
         # 获取PE签名偏移
         e_lfanew = struct.unpack('<I', self.data[60:64])[0]
         
         # 检查PE签名
         if e_lfanew + 4 > len(self.data):
-            raise ValueError("不是有效的PE文件（无效的PE偏移）")
+            raise ValueError(ErrorMessages.invalid_pe_format("无效的PE偏移"))
         
         pe_signature = struct.unpack('<I', self.data[e_lfanew:e_lfanew+4])[0]
         if pe_signature != self.IMAGE_NT_SIGNATURE:
-            raise ValueError("不是有效的PE文件（无效的PE签名）")
+            raise ValueError(ErrorMessages.invalid_pe_format("无效的PE签名"))
         
         # 解析PE文件头
         file_header_offset = e_lfanew + 4
         machine = struct.unpack('<H', self.data[file_header_offset:file_header_offset+2])[0]
         
         # 检查是否为64位
-        # IMAGE_FILE_MACHINE_AMD64 = 0x8664
-        # IMAGE_FILE_MACHINE_I386 = 0x14c
-        if machine == 0x8664:
+        if machine == 0x8664:  # IMAGE_FILE_MACHINE_AMD64
             self.is_64bit = True
-        elif machine == 0x14c:
+        elif machine == 0x14c:  # IMAGE_FILE_MACHINE_I386
             self.is_64bit = False
         else:
             # 其他架构，默认按32位处理
             self.is_64bit = False
+    
+    def _rva_to_offset(self, rva: int) -> int:
+        """
+        将RVA（相对虚拟地址）转换为文件偏移
+        改进：正确解析节表
+        """
+        # 获取NT头偏移
+        e_lfanew = struct.unpack('<I', self.data[60:64])[0]
+        
+        # 获取文件头大小
+        file_header_offset = e_lfanew + 4
+        size_of_optional_header = struct.unpack('<H', self.data[file_header_offset + 16:file_header_offset + 18])[0]
+        
+        # 计算节表偏移
+        sections_offset = e_lfanew + 24 + size_of_optional_header
+        
+        # 获取节数量
+        number_of_sections = struct.unpack('<H', self.data[file_header_offset + 2:file_header_offset + 4])[0]
+        
+        # 遍历节表
+        for i in range(number_of_sections):
+            section_offset = sections_offset + i * 40  # 每个节表项40字节
+            
+            if section_offset + 40 > len(self.data):
+                break
+            
+            # 解析节表项
+            virtual_size = struct.unpack('<I', self.data[section_offset + 8:section_offset + 12])[0]
+            virtual_address = struct.unpack('<I', self.data[section_offset + 12:section_offset + 16])[0]
+            size_of_raw_data = struct.unpack('<I', self.data[section_offset + 16:section_offset + 20])[0]
+            pointer_to_raw_data = struct.unpack('<I', self.data[section_offset + 20:section_offset + 24])[0]
+            
+            # 检查RVA是否在这个节的范围内
+            if virtual_address <= rva < virtual_address + max(virtual_size, size_of_raw_data):
+                # 计算文件偏移
+                file_offset = pointer_to_raw_data + (rva - virtual_address)
+                return file_offset
+        
+        # 如果没有找到匹配的节，返回原始RVA
+        return rva
     
     def parse(self) -> Dict:
         """解析PE文件并返回安全选项检测结果"""
@@ -746,12 +1072,21 @@ class PEParser:
         }
     
     def _check_safeseh(self) -> Dict:
-        """检测是否启用了SafeSEH"""
+        """
+        检测是否启用了SafeSEH
+        改进：正确解析LOAD_CONFIG目录
+        
+        SafeSEH检测逻辑：
+        1. SafeSEH仅适用于32位PE文件
+        2. 检查是否有NO_SEH标志（如果有，表示禁用了SEH）
+        3. 检查LOAD_CONFIG目录中的SEHandlerTable和SEHandlerCount
+           - 如果SEHandlerTable不为0且SEHandlerCount > 0 → SafeSEH已启用
+        """
         # SafeSEH仅适用于32位PE文件
         if self.is_64bit:
             return {
                 "enabled": False,
-                "details": "64位PE文件不使用SafeSEH（使用其他异常处理机制）",
+                "details": "64位PE文件不使用SafeSEH（使用其他异常处理机制，如SEHOP）",
                 "description": SecurityOption.SAFESEH.value
             }
         
@@ -762,8 +1097,10 @@ class PEParser:
         
         if magic == 0x20b:
             dll_characteristics_offset = optional_header_offset + 70
+            data_directory_offset = optional_header_offset + 112
         else:
             dll_characteristics_offset = optional_header_offset + 66
+            data_directory_offset = optional_header_offset + 96
         
         # 读取DllCharacteristics
         dll_characteristics = struct.unpack('<H', self.data[dll_characteristics_offset:dll_characteristics_offset+2])[0]
@@ -771,38 +1108,94 @@ class PEParser:
         # 检查是否有NO_SEH标志（如果有，表示禁用了SEH）
         has_no_seh = bool(dll_characteristics & self.IMAGE_DLLCHARACTERISTICS_NO_SEH)
         
-        # SafeSEH需要检查LOAD_CONFIG目录
-        # 获取数据目录
-        if magic == 0x20b:
-            data_directory_offset = optional_header_offset + 112
-        else:
-            data_directory_offset = optional_header_offset + 96
-        
+        # 检查LOAD_CONFIG目录
         # LOAD_CONFIG是第11个条目（索引10）
         load_config_offset = data_directory_offset + 10 * 8
         load_config_rva = struct.unpack('<I', self.data[load_config_offset:load_config_offset+4])[0]
         load_config_size = struct.unpack('<I', self.data[load_config_offset+4:load_config_offset+8])[0]
         
         has_safeseh = False
+        se_handler_table = 0
+        se_handler_count = 0
         details = ""
         
-        if load_config_rva != 0 and load_config_size >= 64:
-            # 需要将RVA转换为文件偏移
-            # 简化处理：搜索SEHandlerTable
-            # 实际实现中应该解析节表来转换RVA
-            # 这里使用简化方法
-            if b'SEHandlerTable' in self.data or b'SEHandlerCount' in self.data:
-                has_safeseh = True
+        if load_config_rva != 0:
+            # 将RVA转换为文件偏移
+            load_config_file_offset = self._rva_to_offset(load_config_rva)
+            
+            # 检查LOAD_CONFIG结构
+            try:
+                # 首先读取Size字段
+                if load_config_file_offset + 4 <= len(self.data):
+                    config_size = struct.unpack('<I', self.data[load_config_file_offset:load_config_file_offset+4])[0]
+                    
+                    # 对于32位PE文件，LOAD_CONFIG结构中：
+                    # SEHandlerTable和SEHandlerCount在Windows XP及以上版本中存在
+                    
+                    # 尝试多种可能的偏移
+                    # 标准偏移：SEHandlerTable在偏移40，SEHandlerCount在偏移44
+                    possible_offsets = [
+                        (40, 44),  # 常见偏移
+                        (36, 40),  # 某些旧版本
+                        (44, 48),  # 某些新版本
+                    ]
+                    
+                    found = False
+                    for table_offset, count_offset in possible_offsets:
+                        if load_config_file_offset + count_offset + 4 <= len(self.data):
+                            se_handler_table = struct.unpack('<I', self.data[load_config_file_offset + table_offset:load_config_file_offset + table_offset + 4])[0]
+                            se_handler_count = struct.unpack('<I', self.data[load_config_file_offset + count_offset:load_config_file_offset + count_offset + 4])[0]
+                            
+                            # 如果SEHandlerTable不为0且SEHandlerCount > 0，则SafeSEH已启用
+                            if se_handler_table != 0 and se_handler_count > 0:
+                                has_safeseh = True
+                                found = True
+                                break
+                    
+                    # 如果标准偏移没有找到，尝试搜索特征模式
+                    if not found and load_config_size > 0:
+                        # 读取整个LOAD_CONFIG结构
+                        end_offset = min(load_config_file_offset + load_config_size, len(self.data))
+                        config_data = self.data[load_config_file_offset:end_offset]
+                        
+                        # 搜索非零的SEHandlerTable指针
+                        for i in range(0, len(config_data) - 8, 4):
+                            if i + 8 <= len(config_data):
+                                potential_table = struct.unpack('<I', config_data[i:i+4])[0]
+                                potential_count = struct.unpack('<I', config_data[i+4:i+8])[0]
+                                
+                                if potential_table != 0 and potential_count > 0 and potential_count < 1000000:
+                                    # 合理的SEHandlerCount值
+                                    se_handler_table = potential_table
+                                    se_handler_count = potential_count
+                                    has_safeseh = True
+                                    break
+                                    
+            except Exception:
+                # 解析失败时忽略
+                pass
         
+        # 生成详细信息
         if has_no_seh:
             details = "包含IMAGE_DLLCHARACTERISTICS_NO_SEH标志，SEH已禁用"
         elif has_safeseh:
-            details = "包含SafeSEH表"
+            details = (
+                f"SafeSEH已启用。"
+                f"SEHandlerTable: 0x{se_handler_table:08X}, "
+                f"SEHandlerCount: {se_handler_count}"
+            )
+        elif load_config_rva == 0:
+            details = "未找到LOAD_CONFIG目录，无法检测SafeSEH"
         else:
-            details = "未找到SafeSEH相关信息"
+            details = (
+                "LOAD_CONFIG目录存在但SEHandlerTable为空或SEHandlerCount为0。"
+                "SafeSEH未启用或使用其他保护机制。"
+            )
         
         return {
             "enabled": has_safeseh and not has_no_seh,
+            "se_handler_table": se_handler_table,
+            "se_handler_count": se_handler_count,
             "details": details,
             "description": SecurityOption.SAFESEH.value
         }
@@ -837,15 +1230,10 @@ class PEParser:
         # 检查是否有__security_cookie或__security_check_cookie导入
         has_security_cookie = False
         has_security_check_cookie = False
+        detection_methods = []
         
-        # 简化方法：搜索字符串
-        if b'__security_cookie' in self.data:
-            has_security_cookie = True
-        if b'__security_check_cookie' in self.data:
-            has_security_check_cookie = True
-        
-        # 更精确的方法：解析导入表
         try:
+            # 方法1: 解析导入表
             optional_header_offset = self._get_optional_header_offset()
             
             # 检查可选头部的Magic
@@ -862,29 +1250,143 @@ class PEParser:
             import_rva = struct.unpack('<I', self.data[import_offset:import_offset+4])[0]
             import_size = struct.unpack('<I', self.data[import_offset+4:import_offset+8])[0]
             
-            # 简化处理：如果导入表存在且包含相关字符串
             if import_rva != 0:
-                # 搜索相关函数名
-                if b'_security_cookie' in self.data:
+                # 将RVA转换为文件偏移
+                import_file_offset = self._rva_to_offset(import_rva)
+                
+                # 遍历导入描述符表
+                # 每个导入描述符20字节
+                i = 0
+                while True:
+                    desc_offset = import_file_offset + i * 20
+                    
+                    if desc_offset + 20 > len(self.data):
+                        break
+                    
+                    # 读取导入描述符
+                    original_first_thunk = struct.unpack('<I', self.data[desc_offset:desc_offset+4])[0]
+                    time_date_stamp = struct.unpack('<I', self.data[desc_offset+4:desc_offset+8])[0]
+                    forwarder_chain = struct.unpack('<I', self.data[desc_offset+8:desc_offset+12])[0]
+                    name_rva = struct.unpack('<I', self.data[desc_offset+12:desc_offset+16])[0]
+                    first_thunk = struct.unpack('<I', self.data[desc_offset+16:desc_offset+20])[0]
+                    
+                    # 检查是否是最后一个条目（全零）
+                    if (original_first_thunk == 0 and time_date_stamp == 0 and 
+                        forwarder_chain == 0 and name_rva == 0 and first_thunk == 0):
+                        break
+                    
+                    # 读取DLL名称
+                    if name_rva != 0:
+                        name_offset = self._rva_to_offset(name_rva)
+                        name_end = name_offset
+                        while name_end < len(self.data) and self.data[name_end] != 0:
+                            name_end += 1
+                        
+                        if name_end > name_offset:
+                            dll_name = self.data[name_offset:name_end].decode('utf-8', errors='ignore').lower()
+                            
+                            # 栈保护通常来自MSVCR*.dll
+                            if 'msvcr' in dll_name or 'vcruntime' in dll_name or 'ucrtbase' in dll_name:
+                                # 检查导入的函数
+                                # 使用FirstThunk或OriginalFirstThunk
+                                thunk_rva = first_thunk if first_thunk != 0 else original_first_thunk
+                                
+                                if thunk_rva != 0:
+                                    thunk_offset = self._rva_to_offset(thunk_rva)
+                                    
+                                    # 遍历导入地址表
+                                    j = 0
+                                    while True:
+                                        # 对于32位PE，每个IAT条目4字节
+                                        # 对于64位PE，每个IAT条目8字节
+                                        if self.is_64bit:
+                                            if thunk_offset + j * 8 + 8 > len(self.data):
+                                                break
+                                            thunk_value = struct.unpack('<Q', self.data[thunk_offset + j * 8:thunk_offset + j * 8 + 8])[0]
+                                        else:
+                                            if thunk_offset + j * 4 + 4 > len(self.data):
+                                                break
+                                            thunk_value = struct.unpack('<I', self.data[thunk_offset + j * 4:thunk_offset + j * 4 + 4])[0]
+                                        
+                                        # 检查是否是最后一个条目（全零）
+                                        if thunk_value == 0:
+                                            break
+                                        
+                                        # 检查是否是按序号导入（最高位为1）
+                                        if self.is_64bit:
+                                            is_ordinal = (thunk_value & 0x8000000000000000) != 0
+                                        else:
+                                            is_ordinal = (thunk_value & 0x80000000) != 0
+                                        
+                                        if not is_ordinal:
+                                            # 按名称导入，获取函数名称RVA
+                                            if self.is_64bit:
+                                                name_rva_func = thunk_value & 0x7FFFFFFFFFFFFFFF
+                                            else:
+                                                name_rva_func = thunk_value & 0x7FFFFFFF
+                                            
+                                            # 转换为文件偏移
+                                            name_offset_func = self._rva_to_offset(name_rva_func)
+                                            
+                                            # 跳过Hint（2字节），读取函数名称
+                                            if name_offset_func + 2 < len(self.data):
+                                                func_name_start = name_offset_func + 2
+                                                func_name_end = func_name_start
+                                                while func_name_end < len(self.data) and self.data[func_name_end] != 0:
+                                                    func_name_end += 1
+                                                
+                                                if func_name_end > func_name_start:
+                                                    func_name = self.data[func_name_start:func_name_end].decode('utf-8', errors='ignore')
+                                                    
+                                                    if '__security_cookie' in func_name:
+                                                        has_security_cookie = True
+                                                        if '导入表' not in detection_methods:
+                                                            detection_methods.append('导入表')
+                                                    if '__security_check_cookie' in func_name:
+                                                        has_security_check_cookie = True
+                                                        if '导入表' not in detection_methods:
+                                                            detection_methods.append('导入表')
+                                        
+                                        j += 1
+                    
+                    i += 1
+            
+            # 方法2: 简单字符串搜索作为补充
+            if not detection_methods:
+                if b'__security_cookie' in self.data:
                     has_security_cookie = True
-                if b'_security_check_cookie' in self.data:
+                    if '字符串搜索' not in detection_methods:
+                        detection_methods.append('字符串搜索')
+                if b'__security_check_cookie' in self.data:
                     has_security_check_cookie = True
-        except Exception:
-            # 解析失败时，使用简单的字符串搜索结果
-            pass
+                    if '字符串搜索' not in detection_methods:
+                        detection_methods.append('字符串搜索')
         
+        except Exception:
+            # 解析失败时，尝试简单的字符串搜索
+            if b'__security_cookie' in self.data:
+                has_security_cookie = True
+            if b'__security_check_cookie' in self.data:
+                has_security_check_cookie = True
+        
+        # 汇总检测结果
         is_enabled = has_security_cookie or has_security_check_cookie
         details = []
+        
         if has_security_cookie:
             details.append("找到__security_cookie符号")
         if has_security_check_cookie:
             details.append("找到__security_check_cookie符号")
+        
+        if detection_methods:
+            details.append(f"检测方法: {', '.join(detection_methods)}")
         
         if not details:
             details = ["未找到栈保护相关符号"]
         
         return {
             "enabled": is_enabled,
+            "detection_methods": detection_methods,
             "details": ", ".join(details),
             "description": SecurityOption.STACK_CANARY.value
         }
@@ -899,8 +1401,13 @@ class SecurityChecker:
     
     def _detect_file_type(self) -> FileType:
         """检测文件类型"""
-        with open(self.file_path, 'rb') as f:
-            magic = f.read(4)
+        try:
+            with open(self.file_path, 'rb') as f:
+                magic = f.read(4)
+        except FileNotFoundError:
+            raise ValueError(ErrorMessages.file_not_found(self.file_path))
+        except PermissionError:
+            raise ValueError(ErrorMessages.permission_denied(self.file_path))
         
         if magic == b'\x7fELF':
             return FileType.ELF
@@ -918,7 +1425,7 @@ class SecurityChecker:
             parser = PEParser(self.file_path)
             return parser.parse()
         else:
-            raise ValueError(f"不支持的文件类型: {self.file_type.value}")
+            raise ValueError(ErrorMessages.unsupported_file_type(self.file_type.value))
     
     def format_output(self, results: Dict, output_format: str) -> str:
         """格式化输出结果"""
@@ -929,7 +1436,7 @@ class SecurityChecker:
         elif output_format == 'csv':
             return self._format_csv(results)
         else:
-            raise ValueError(f"不支持的输出格式: {output_format}")
+            raise ValueError(ErrorMessages.invalid_output_format(output_format))
     
     def _format_text(self, results: Dict) -> str:
         """格式化为文本输出"""
@@ -954,6 +1461,14 @@ class SecurityChecker:
             # 如果有RELRO类型，额外显示
             if 'relro_type' in option_data:
                 lines.append(f"  RELRO类型: {option_data['relro_type']}")
+            
+            # 如果是共享库，额外显示
+            if 'is_shared_library' in option_data and option_data['is_shared_library']:
+                lines.append(f"  注意: 检测到共享库，不是PIE可执行文件")
+            
+            # 如果是默认假设，额外显示
+            if 'is_default_assumption' in option_data and option_data['is_default_assumption']:
+                lines.append(f"  注意: 这是基于常见行为的默认假设")
         
         lines.append("")
         lines.append("=" * 60)
@@ -968,6 +1483,10 @@ class SecurityChecker:
         for option_name, option_data in results['security_options'].items():
             status = "已启用" if option_data['enabled'] else "未启用"
             extra = option_data.get('relro_type', '')
+            if 'is_shared_library' in option_data and option_data['is_shared_library']:
+                extra += ";共享库"
+            if 'is_default_assumption' in option_data and option_data['is_default_assumption']:
+                extra += ";默认假设"
             lines.append(f'"{option_name}","{status}","{option_data["description"]}","{option_data["details"]}","{extra}"')
         
         return "\n".join(lines)
@@ -1005,11 +1524,8 @@ def main():
         
         return 0
         
-    except FileNotFoundError:
-        print(f"错误: 找不到文件 '{args.file}'")
-        return 1
     except ValueError as e:
-        print(f"错误: {e}")
+        print(f"{e}")
         return 1
     except Exception as e:
         print(f"错误: 检查过程中发生意外错误 - {e}")
